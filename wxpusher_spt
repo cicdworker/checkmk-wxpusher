@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+# WxPusher SPT (single recipient)
+"""Checkmk individual PROBLEM and RECOVERY notifications for one private SPT."""
+
+import http.client
+import json
+import os
+import re
+import ssl
+import stat
+import sys
+from pathlib import Path
+
+
+MESSAGES = {
+    ("HOST", "PROBLEM"): "Checkmk host problem",
+    ("HOST", "RECOVERY"): "Checkmk host recovered",
+    ("SERVICE", "PROBLEM"): "Checkmk service problem",
+    ("SERVICE", "RECOVERY"): "Checkmk service recovered",
+}
+
+ACCEPTED = (0, "WxPusher accepted one request. Confirm receipt on the device.")
+SKIPPED = (0, "Skipped event outside the problem/recovery scope.")
+TRANSIENT = (1, "Temporary delivery failure. Check device before any replay.")
+CONFIG = (2, "Check site root, private SPT file and rule parameters.")
+FINAL = (2, "Delivery not confirmed. Check device, endpoint and SPT.")
+
+
+def read_token(root):
+    # Only read the fixed file owned by the site user. Never log its contents.
+    site = Path(root)
+    if not site.is_absolute():
+        raise ValueError
+    fd = os.open(site / ".wxpusher-spt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) not in (0o400, 0o600)
+                or st.st_size > 512):
+            raise ValueError
+        raw = os.read(fd, 513)
+        if (len(raw) != st.st_size
+                or not re.fullmatch(rb"SPT_[A-Za-z0-9_-]+(?:\r?\n)?", raw)
+                or raw.rstrip(b"\r\n") == b"SPT_xxx"):
+            raise ValueError
+        return raw.rstrip(b"\r\n").decode("ascii")
+    finally:
+        os.close(fd)
+
+
+def accepted(obj):
+    def ok(item):
+        return (isinstance(item, dict) and type(item.get("code")) is int
+                and item["code"] == 1000 and item.get("success", True) is True)
+
+    return (ok(obj) and isinstance(obj.get("data"), list)
+            and len(obj["data"]) == 1 and ok(obj["data"][0]))
+
+
+def send(spt, content):
+    body = json.dumps({"spt": spt, "content": content}).encode("ascii")
+    # One direct request. HTTPSConnection does not follow redirects.
+    conn = http.client.HTTPSConnection("wxpusher.zjiecode.com", timeout=8)
+    try:
+        conn.request("POST", "/api/send/message/simple-push", body,
+                     {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status in (408, 429) or 500 <= response.status <= 599:
+            return TRANSIENT
+        if response.status != 200:
+            return FINAL
+        raw = response.read(16385)
+        if len(raw) > 16384:
+            return FINAL
+        return ACCEPTED if accepted(json.loads(raw.decode("utf-8"))) else FINAL
+    finally:
+        conn.close()
+
+
+def notify(env):
+    event = env.get("NOTIFY_NOTIFICATIONTYPE")
+    if not event:
+        return CONFIG
+    if event not in ("PROBLEM", "RECOVERY"):
+        return SKIPPED
+    message = MESSAGES.get((env.get("NOTIFY_WHAT"), event))
+    label = env.get("NOTIFY_PARAMETER_1", "")
+    if (not message or env.get("NOTIFY_PARAMETER_2")
+            or (label and not re.fullmatch(r"R[0-9]{2}", label))):
+        return CONFIG
+    if label:
+        message += " [" + label + "]"
+    try:
+        spt = read_token(env.get("OMD_ROOT", ""))
+    except (OSError, ValueError):
+        return CONFIG
+    try:
+        return send(spt, message + ". Check the dashboard.")
+    except ssl.SSLCertVerificationError:
+        return FINAL
+    except (OSError, http.client.HTTPException):
+        return TRANSIENT
+    except (ValueError, RecursionError):
+        return FINAL
+
+
+def main():
+    try:
+        code, status = notify(os.environ)
+    except Exception:
+        # A traceback or response body could expose the SPT in notification history.
+        code, status = FINAL
+    print(status)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
