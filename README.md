@@ -4,6 +4,8 @@
 
 [WxPusher 官网](https://wxpusher.zjiecode.com/) · [Checkmk 通知脚本说明](https://docs.checkmk.com/latest/en/notifications.html) · [English](#english)
 
+[手动通知没响，故障和恢复提醒会失效吗？](event_route.md) 用 11 组合成事件离线核对脚本的判断，看看哪些通知会被跳过。
+
 ## 收件效果
 
 给一条服务规则设置可选编号 `R01` 后，手机上可能依次出现下面两条消息。
